@@ -1,0 +1,15 @@
+openai
+tiktoken
+youtube-transcript-api
+yt-dlp
+faster-whisper
+pydub
+ffmpeg-python
+pysrt
+srt
+requests
+pathlib
+python-dotenv
+nltk
+regex
+audioop-lts
