@@ -5,11 +5,19 @@ import sys
 import json
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple, Any
 from youtube_transcript_api import YouTubeTranscriptApi
-from youtube_transcript_api.formatters import TextFormatter, SRTFormatter, WebVTTFormatter
+from youtube_transcript_api.formatters import TextFormatter, SRTFormatter  # kept for fallback if you want
 
+# Global config
+OUTDIR = Path(os.getenv("TRANSCRIBE_OUTDIR", "out"))
+LANG_PRIORITY = [x.strip() for x in os.getenv("TRANSCRIBE_LANG_PRIORITY", "en,en-US,en-GB").split(",") if x.strip()]
+ASR_MODEL = os.getenv("TRANSCRIBE_ASR_MODEL", "medium")   # tiny/base/small/medium/large-v3
+DEVICE = os.getenv("TRANSCRIBE_DEVICE", "auto")           # auto/cpu/cuda
+
+# UTF-8 console encoding on Windows
 if os.name == "nt":
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -17,9 +25,7 @@ if os.name == "nt":
     except Exception:
         pass
 
-
-
-# ---- Utils -------------------------------------------------------------------
+# Utils
 YT_ID_RE = re.compile(r"(?:v=|youtu\.be/|/shorts/|/live/)([A-Za-z0-9_-]{11})")
 
 def parse_video_id(url_or_id: str) -> str:
@@ -44,10 +50,162 @@ def _which_ffbin(bin_name: str, ffmpeg_location: Optional[str]) -> str:
             return str(fp)
     return bin_name  # let PATH resolve
 
-# ---- YouTube captions path (FetchedTranscript) --------------------------------
+# Data structs
+@dataclass
+class Segment:
+    text: str
+    start: float
+    end: float
+
+@dataclass
+class Sentence:
+    start: float
+    end: float
+    text: str
+
+# Sentence merging (segment-based)
+_PUNCT_BREAK = {".", "!", "?", "。", "！", "？"}
+_PAUSE_BREAK_SEC = 0.60  # break sentence if gap between segments >= 600ms
+
+def _clean_text(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").strip())
+
+def _ends_sentence(s: str) -> bool:
+    s = _clean_text(s)
+    return bool(s) and s[-1] in _PUNCT_BREAK
+
+def segments_to_sentences(segments: List[Segment],
+                          pause_break: float = _PAUSE_BREAK_SEC) -> List[Sentence]:
+    """Merge adjacent ASR (or caption) segments into full sentences using punctuation or long gaps."""
+    out: List[Sentence] = []
+    buf_text = []
+    sent_start = None
+    last_end = None
+
+    for i, seg in enumerate(segments):
+        t = _clean_text(seg.text)
+        if not t:
+            continue
+        if sent_start is None:
+            sent_start = seg.start
+        buf_text.append(t)
+
+        end_here = False
+        if _ends_sentence(t):
+            end_here = True
+        else:
+            # lookahead gap to next seg
+            if i + 1 < len(segments):
+                gap = max(0.0, segments[i+1].start - seg.end)
+                if gap >= pause_break:
+                    end_here = True
+        if end_here:
+            full = _clean_text(" ".join(buf_text))
+            out.append(Sentence(start=sent_start, end=seg.end, text=full))
+            buf_text = []
+            sent_start = None
+        last_end = seg.end
+
+    # tail
+    if buf_text and sent_start is not None and last_end is not None:
+        full = _clean_text(" ".join(buf_text))
+        out.append(Sentence(start=sent_start, end=last_end, text=full))
+
+    return out
+
+DEFAULT_CPS = 13.0      # chars/sec
+MAX_CHARS_PER_CUE = 84  # ~2 lines × 42 chars
+MIN_DUR = 1.0           # sec
+MAX_DUR = 7.0           # sec
+
+def _split_text_by_budget(text: str, budget: int) -> List[str]:
+    text = _clean_text(text)
+    if not text:
+        return []
+    out, cur = [], []
+    cur_len = 0
+    for tok in text.split(" "):
+        add = len(tok) + (1 if cur else 0)
+        if cur_len + add > budget and cur:
+            out.append(" ".join(cur))
+            cur, cur_len = [tok], len(tok)
+        else:
+            cur.append(tok)
+            cur_len += add
+    if cur:
+        out.append(" ".join(cur))
+    return out
+
+def sentence_to_cues(sent: Sentence,
+                     cps: float = DEFAULT_CPS,
+                     max_chars_per_cue: int = MAX_CHARS_PER_CUE,
+                     min_dur: float = MIN_DUR,
+                     max_dur: float = MAX_DUR) -> List[dict]:
+    """
+    Split one sentence into 1..N cues. Durations are proportional to char count
+    and clamped, but total equals the sentence span. No word-boundary snapping (no word times).
+    """
+    chunks = _split_text_by_budget(sent.text, max_chars_per_cue)
+    if not chunks:
+        return []
+    S = max(0.0, sent.end - sent.start)
+    if S <= 0.0:
+        # zero/negative span: make a tiny cue
+        return [{"text": chunks[0], "start": sent.start, "duration": 0.01}]
+
+    # initial desired durations by cps, clamped
+    desired = [max(min_dur, min(max_dur, max(0.01, len(c)/max(1e-6, cps)))) for c in chunks]
+    # scale to sentence span
+    total_desired = sum(desired) or 1.0
+    scale = S / total_desired
+    desired = [d * scale for d in desired]
+
+    # build cues linearly over the sentence span
+    cues = []
+    t = sent.start
+    for i, c in enumerate(chunks):
+        dur = desired[i]
+        # ensure we don't exceed sentence end on accumulation
+        if i == len(chunks) - 1:
+            end_t = sent.end
+        else:
+            end_t = min(sent.end, t + dur)
+        cues.append({"text": c, "start": t, "duration": max(0.0, end_t - t)})
+        t = end_t
+    return cues
+
+def adjust_cue_boundaries(cues: List[dict], gap: float = 0.3) -> List[dict]:
+    if not cues:
+        return cues
+    half = gap / 2.0
+
+    for i in range(len(cues) - 1):
+        c1 = cues[i]
+        c2 = cues[i + 1]
+
+        s1, e1 = c1["start"], c1["end"]
+        s2, e2 = c2["start"], c2["end"]
+
+        if (s2 - e1) >= gap:
+            continue
+
+        mid = 0.5 * (e1 + s2)
+        new_e1 = max(s1, mid - half)
+        new_s2 = min(e2, mid + half)
+
+        c1["end"] = new_e1
+        c1["duration"] = max(0.0, new_e1 - s1)
+
+        c2["start"] = new_s2
+        c2["duration"] = max(0.0, e2 - new_s2)
+
+    return cues
+
+
+# YouTube captions path (FetchedTranscript)
+
 def fetch_captions_ft(video_id: str, lang_priority: List[str], debug: bool = False):
     api = YouTubeTranscriptApi()
-
     try:
         ft = api.fetch(video_id, languages=list(lang_priority))
         if any(seg.text.strip() for seg in ft):
@@ -60,7 +218,6 @@ def fetch_captions_ft(video_id: str, lang_priority: List[str], debug: bool = Fal
 
     try:
         tlist = api.list(video_id)
-
         for finder_name in ("find_manually_created_transcript", "find_generated_transcript"):
             finder = getattr(tlist, finder_name, None)
             if finder:
@@ -91,8 +248,6 @@ def fetch_captions_ft(video_id: str, lang_priority: List[str], debug: bool = Fal
         for tr in tlist:
             try:
                 ft = tr.fetch()
-
-                
                 if any(seg.text.strip() for seg in ft):
                     if debug:
                         print(f"[DEBUG] Captions fallback: using track {tr.language_code}")
@@ -100,14 +255,26 @@ def fetch_captions_ft(video_id: str, lang_priority: List[str], debug: bool = Fal
             except Exception as e:
                 if debug:
                     print(f"[DEBUG] generic fetch on track failed: {type(e).__name__}: {e}")
-
     except Exception as e:
         if debug:
             print(f"[DEBUG] list(video_id) failed: {type(e).__name__}: {e}")
 
     return None
 
-# ---- YouTube audio download (yt-dlp) ------------------------------------------
+def ft_to_segments(ft) -> List[Segment]:
+    segs: List[Segment] = []
+    for item in ft:
+        txt = _clean_text(getattr(item, "text", "") or "")
+        if not txt:
+            continue
+        start = float(getattr(item, "start", 0.0))
+        dur = float(getattr(item, "duration", 0.0))
+        segs.append(Segment(text=txt, start=start, end=start+dur))
+    return segs
+
+
+# YouTube audio download (yt-dlp)
+
 def download_audio(url: str, outdir: Path, ffmpeg_location: Optional[str], debug: bool=False) -> Path:
     out_tpl = str(outdir / "%(id)s.%(ext)s")
     cmd = ["yt-dlp", "-f", "bestaudio/best", "-o", out_tpl, url]
@@ -125,11 +292,10 @@ def download_audio(url: str, outdir: Path, ffmpeg_location: Optional[str], debug
         print(f"[DEBUG] Downloaded audio: {files[0]}")
     return files[0]
 
-# ---- Local MP4: find & extract subtitles -------------------------------------
+
+# Local MP4: find & extract subtitles
+
 def ffprobe_subtitle_streams(media: Path, ffmpeg_location: Optional[str], debug: bool=False) -> List[dict]:
-    """
-    Return a list of subtitle streams with index/codec_name/lang/title.
-    """
     ffprobe_bin = _which_ffbin("ffprobe", ffmpeg_location)
     cmd = [
         ffprobe_bin, "-v", "error",
@@ -149,7 +315,6 @@ def ffprobe_subtitle_streams(media: Path, ffmpeg_location: Optional[str], debug:
     return data.get("streams", []) or []
 
 def pick_subtitle_stream(streams: List[dict], lang_priority: List[str]) -> Optional[dict]:
-    # Try to match language priority in tags.language
     def lang_of(s):
         tags = s.get("tags") or {}
         return (tags.get("language") or tags.get("LANGUAGE") or "").lower()
@@ -158,7 +323,6 @@ def pick_subtitle_stream(streams: List[dict], lang_priority: List[str]) -> Optio
         for s in streams:
             if lang and lang_of(s) == lang:
                 return s
-    # Fallback: first stream
     return streams[0] if streams else None
 
 def extract_subs_to_srt(media: Path, stream_index: int, out_srt: Path, ffmpeg_location: Optional[str], debug: bool=False) -> bool:
@@ -174,7 +338,7 @@ def extract_subs_to_srt(media: Path, stream_index: int, out_srt: Path, ffmpeg_lo
     proc = subprocess.run(cmd, capture_output=True, text=True)
     return proc.returncode == 0 and out_srt.exists() and out_srt.stat().st_size > 0
 
-# ---- Minimal SRT → dict segments parser --------------------------------------
+# Minimal SRT
 _SRT_TS_RE = re.compile(
     r"(?P<h>\d{2}):(?P<m>\d{2}):(?P<s>\d{2}),(?P<ms>\d{3})\s*-->\s*(?P<h2>\d{2}):(?P<m2>\d{2}):(?P<s2>\d{2}),(?P<ms2>\d{3})"
 )
@@ -182,22 +346,19 @@ _SRT_TS_RE = re.compile(
 def _ts_to_seconds(h, m, s, ms) -> float:
     return int(h)*3600 + int(m)*60 + int(s) + int(ms)/1000.0
 
-def parse_srt_to_segments(srt_text: str) -> List[dict]:
-    segments: List[dict] = []
-    # Split on blank lines
+def parse_srt_to_segments(srt_text: str) -> List[Segment]:
+    segs: List[Segment] = []
     blocks = re.split(r"\r?\n\r?\n", srt_text.strip(), flags=re.MULTILINE)
     for block in blocks:
         lines = [ln.strip("\ufeff") for ln in block.splitlines() if ln.strip() != ""]
         if not lines:
             continue
-        # optional cue number line first
         if lines and lines[0].isdigit() and len(lines) >= 2:
             lines = lines[1:]
         if not lines:
             continue
         m = _SRT_TS_RE.search(lines[0])
         if not m:
-            # Sometimes the timestamp is line 2
             if len(lines) > 1:
                 m = _SRT_TS_RE.search(lines[1])
                 text_lines = lines[2:]
@@ -211,19 +372,20 @@ def parse_srt_to_segments(srt_text: str) -> List[dict]:
         end   = _ts_to_seconds(m.group("h2"), m.group("m2"), m.group("s2"), m.group("ms2"))
         text  = " ".join(ln.replace("\u2028", " ").replace("\u2029", " ") for ln in text_lines).strip()
         if text:
-            segments.append({"text": text, "start": start, "duration": max(0.0, end - start)})
-    return segments
+            segs.append(Segment(text=_clean_text(text), start=start, end=end))
+    return segs
 
-# ---- Whisper ASR --------------------------------------------------------------
+
+# Whisper ASR
+
 def whisper_transcribe(
     audio_or_video_path: Path,
     model_size: str = "medium",
     device: str = "auto",
-    word_timestamps: bool = False,
     vad: bool = True,
     language: Optional[str] = None,
     debug: bool = False,
-) -> Tuple[List[dict], str]:
+) -> Tuple[List[Segment], str]:
     from faster_whisper import WhisperModel  # lazy import
 
     if device == "auto":
@@ -246,23 +408,25 @@ def whisper_transcribe(
     segments_iter, info = model.transcribe(
         str(audio_or_video_path),
         vad_filter=vad,
-        word_timestamps=word_timestamps,
         language=language,
     )
     lang = getattr(info, "language", None) or "unknown"
 
-    segments: List[dict] = []
+    segs: List[Segment] = []
     for seg in segments_iter:
+        txt = _clean_text(seg.text or "")
+        if not txt:
+            continue
         start = float(seg.start); end = float(seg.end)
-        text = (seg.text or "").strip()
-        if text:
-            segments.append({"text": text, "start": start, "duration": max(0.0, end - start)})
+        segs.append(Segment(text=txt, start=start, end=end))
 
     if debug:
-        print(f"[DEBUG] Whisper produced {len(segments)} segments; lang={lang}")
-    return segments, lang
+        print(f"[DEBUG] Whisper produced {len(segs)} segments; lang={lang}")
+    return segs, lang
 
-# ---- Manual writers for dict segments ----------------------------------------
+
+# Writers
+
 def _srt_ts(seconds: float) -> str:
     ms = int(round((seconds - int(seconds)) * 1000))
     s = int(seconds) % 60
@@ -270,105 +434,84 @@ def _srt_ts(seconds: float) -> str:
     h = int(seconds) // 3600
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
-def _vtt_ts(seconds: float) -> str:
-    ms = int(round((seconds - int(seconds)) * 1000))
-    s = int(seconds) % 60
-    m = (int(seconds) // 60) % 60
-    h = int(seconds) // 3600
-    return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+def write_txt_from_sentences(sents: List[Sentence], outpath: Path):
+    outpath.write_text(" ".join(_clean_text(s.text) for s in sents if _clean_text(s.text)), encoding="utf-8")
 
-def write_txt_from_dicts(segments: List[dict], outpath: Path):
-    pieces = []
-    for s in segments:
-        t = (s.get("text", "") or "").replace("\n", " ").strip()
-        if t:
-            pieces.append(t)
-    outpath.write_text(" ".join(pieces), encoding="utf-8")
-
-def write_srt_from_dicts(segments: List[dict], outpath: Path):
+def write_srt_from_cues(cues: List[dict], outpath: Path):
     lines = []
     idx = 1
-    for s in segments:
-        t = (s.get("text", "") or "").replace("\n", " ").strip()
+    for cu in cues:
+        t = _clean_text(cu.get("text", ""))
         if not t:
             continue
-        start = float(s.get("start", 0.0))
-        end = start + float(s.get("duration", 0.0))
+        start = float(cu.get("start", 0.0))
+        end = start + float(cu.get("duration", 0.0))
         lines.append(str(idx))
         lines.append(f"{_srt_ts(start)} --> {_srt_ts(end)}")
         lines.append(t)
         lines.append("")
         idx += 1
+    
     outpath.write_text("\n".join(lines), encoding="utf-8")
 
-def write_vtt_from_dicts(segments: List[dict], outpath: Path):
-    lines = ["WEBVTT", ""]
-    for s in segments:
-        t = (s.get("text", "") or "").replace("\n", " ").strip()
-        if not t:
-            continue
-        start = float(s.get("start", 0.0))
-        end = start + float(s.get("duration", 0.0))
-        lines.append(f"{_vtt_ts(start)} --> {_vtt_ts(end)}")
-        lines.append(t)
-        lines.append("")
-    outpath.write_text("\n".join(lines), encoding="utf-8")
 
-# ---- Orchestration ------------------------------------------------------------
+# Transcribe
+
 def transcribe(
     input_arg: str,
-    outdir: Path,
-    lang_priority: List[str],
     force_asr: bool,
-    asr_model: str,
-    device: str,
-    word_timestamps: bool,
-    write_txt_out: bool,
-    write_srt_out: bool,
-    write_vtt_out: bool,
     asr_language: Optional[str],
     no_vad: bool,
     ffmpeg_location: Optional[str],
     debug: bool,
 ) -> Path:
-    outdir.mkdir(parents=True, exist_ok=True)
+    OUTDIR.mkdir(parents=True, exist_ok=True)
+    base = OUTDIR / "transcript"
+
+    def build_and_write_from_segments(segs: List[Segment]):
+        sents = segments_to_sentences(segs)
+
+        write_txt_from_sentences(sents, base.with_suffix(".txt"))
+
+        cues: List[dict] = []
+        for s in sents:
+            cues.append({
+                "text": s.text,
+                "start": s.start,
+                "end": s.end,
+                "duration": max(0.0, s.end - s.start)
+            })
+
+        cues = adjust_cue_boundaries(cues, gap=0.3)
+
+        write_srt_from_cues(cues, base.with_suffix(".srt"))
+
 
     if is_local_media(input_arg):
-        # ---------- Local media ----------
         media_path = Path(input_arg)
-        base = outdir / "transcript"
-
-        used_asr = False
-        dict_segments: List[dict] = []
+        segs: List[Segment] = []
 
         if not force_asr:
-            # Try embedded subs
             streams = ffprobe_subtitle_streams(media_path, ffmpeg_location, debug=debug)
             if streams:
-                pick = pick_subtitle_stream(streams, lang_priority)
+                pick = pick_subtitle_stream(streams, LANG_PRIORITY)
                 if pick is not None:
                     idx = pick.get("index", 0)
                     with tempfile.TemporaryDirectory() as td:
-                        srt_out = Path(td) / f"transcript.srt"
+                        srt_out = Path(td) / "transcript.srt"
                         ok = extract_subs_to_srt(media_path, idx, srt_out, ffmpeg_location, debug=debug)
                         if ok:
                             srt_text = srt_out.read_text(encoding="utf-8", errors="replace")
-                            dict_segments = parse_srt_to_segments(srt_text)
+                            segs = parse_srt_to_segments(srt_text)
                             if debug:
-                                print(f"[DEBUG] Extracted SRT → {len(dict_segments)} segments from embedded subs.")
-            # If no usable subs, switch to ASR
-            if not dict_segments:
-                if debug:
-                    print("[DEBUG] No embedded subtitles (or empty); switching to ASR.")
-                force_asr = True
-
-        if force_asr:
-            used_asr = True
-            dict_segments, detected_lang = whisper_transcribe(
+                                print(f"[DEBUG] Extracted SRT → {len(segs)} segments from embedded subs.")
+        if not segs:
+            if debug:
+                print("[DEBUG] No embedded subtitles (or empty); switching to ASR.")
+            segs, detected_lang = whisper_transcribe(
                 media_path,
-                model_size=asr_model,
-                device=device,
-                word_timestamps=word_timestamps,
+                model_size=ASR_MODEL,
+                device=DEVICE,
                 language=asr_language,
                 vad=not no_vad,
                 debug=debug,
@@ -376,49 +519,33 @@ def transcribe(
             if debug:
                 print(f"[DEBUG] ASR language detected: {detected_lang}")
 
-        final_count = len(dict_segments)
-        if debug:
-            print(f"[DEBUG] Final segment count: {final_count}")
-        if final_count == 0:
-            raise RuntimeError("Transcription produced 0 segments for local media. Try --force-asr, --no-vad, or check ffmpeg/ffprobe.")
+        if not segs:
+            raise RuntimeError("No subtitles extracted and ASR produced 0 segments.")
 
-        # Write outputs (dict writers)
-        if write_txt_out:
-            write_txt_from_dicts(dict_segments, base.with_suffix(".txt"))
-        if write_srt_out:
-            write_srt_from_dicts(dict_segments, base.with_suffix(".srt"))
-        if write_vtt_out:
-            write_vtt_from_dicts(dict_segments, base.with_suffix(".vtt"))
-
+        build_and_write_from_segments(segs)
         return base
 
     else:
-        # ---------- YouTube ----------
         vid = parse_video_id(input_arg)
-        base = outdir / "transcript"
-
-        used_asr = False
+        segs: List[Segment] = []
         captions_ft: Any = None
-        dict_segments: List[dict] = []
 
         if not force_asr:
             if debug:
                 print("[DEBUG] Trying YouTube captions path first…")
-            captions_ft = fetch_captions_ft(vid, lang_priority, debug=debug)
-            if captions_ft is None:
-                if debug:
-                    print("[DEBUG] No usable captions; switching to ASR.")
-                force_asr = True
+            captions_ft = fetch_captions_ft(vid, LANG_PRIORITY, debug=debug)
+            if captions_ft is not None:
+                segs = ft_to_segments(captions_ft)
 
-        if force_asr:
-            used_asr = True
+        if not segs:
+            if debug:
+                print("[DEBUG] No usable captions; switching to ASR.")
             with tempfile.TemporaryDirectory() as td:
                 audio = download_audio(input_arg, Path(td), ffmpeg_location=ffmpeg_location, debug=debug)
-                dict_segments, detected_lang = whisper_transcribe(
+                segs, detected_lang = whisper_transcribe(
                     Path(audio),
-                    model_size=asr_model,
-                    device=device,
-                    word_timestamps=word_timestamps,
+                    model_size=ASR_MODEL,
+                    device=DEVICE,
                     language=asr_language,
                     vad=not no_vad,
                     debug=debug,
@@ -426,76 +553,35 @@ def transcribe(
                 if debug:
                     print(f"[DEBUG] ASR language detected: {detected_lang}")
 
-        final_count = (len(dict_segments) if used_asr else len(captions_ft or []))
-        if debug:
-            print(f"[DEBUG] Final segment count: {final_count}")
-        if final_count == 0:
-            raise RuntimeError("Transcription produced 0 segments for YouTube. Try --force-asr, --no-vad, or adjust languages.")
+        if not segs:
+            raise RuntimeError("Transcription produced 0 segments for YouTube.")
 
-        # Write outputs
-        if not used_asr:
-            # Use library formatters
-            if write_txt_out:
-                Path(base.with_suffix(".txt")).write_text(
-                    TextFormatter().format_transcript(captions_ft), encoding="utf-8"
-                )
-            if write_srt_out:
-                Path(base.with_suffix(".srt")).write_text(
-                    SRTFormatter().format_transcript(captions_ft), encoding="utf-8"
-                )
-            if write_vtt_out:
-                Path(base.with_suffix(".vtt")).write_text(
-                    WebVTTFormatter().format_transcript(captions_ft), encoding="utf-8"
-                )
-        else:
-            # Dict writers for ASR
-            if write_txt_out:
-                write_txt_from_dicts(dict_segments, base.with_suffix(".txt"))
-            if write_srt_out:
-                write_srt_from_dicts(dict_segments, base.with_suffix(".srt"))
-            if write_vtt_out:
-                write_vtt_from_dicts(dict_segments, base.with_suffix(".vtt"))
-
+        build_and_write_from_segments(segs)
         return base
 
-# ---- CLI ---------------------------------------------------------------------
 def main():
-    p = argparse.ArgumentParser(description="Transcribe a YouTube URL or local media (captions first, Whisper fallback).")
+    p = argparse.ArgumentParser(
+        description="Transcribe a YouTube URL or local media (captions first, Whisper fallback). "
+                    "Always writes transcript.txt and transcript.srt. "
+                    "Globals control outdir/lang-priority/asr-model/device."
+    )
     p.add_argument("input", help="YouTube URL/ID OR local media path (e.g., .mp4)")
-    p.add_argument("-o", "--outdir", default="out", help="Output directory (default: out)")
-    p.add_argument("--lang-priority", default="en,en-US,en-GB", help="Comma list of preferred languages")
     p.add_argument("--force-asr", action="store_true", help="Skip captions/subtitles and use Whisper directly")
-    p.add_argument("--asr-model", default="medium", help="Whisper model: tiny/base/small/medium/large-v3")
-    p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"], help="ASR device (default auto)")
-    p.add_argument("--word-timestamps", action="store_true", help="Word-level timing (ASR cost ↑)")
-    p.add_argument("--txt", action="store_true", help="Write plain text transcript")
-    p.add_argument("--srt", action="store_true", help="Write SRT subtitles")
-    p.add_argument("--vtt", action="store_true", help="Write VTT subtitles")
     p.add_argument("--asr-language", default=None, help="Force ASR language (e.g., en); default: auto-detect")
     p.add_argument("--no-vad", action="store_true", help="Disable VAD filtering in ASR")
     p.add_argument("--ffmpeg-location", default=None, help="Path to ffmpeg bin dir or ffmpeg.exe (and ffprobe)")
     p.add_argument("--debug", action="store_true", help="Print debug info")
     args = p.parse_args()
 
-    write_txt_out = args.txt or (not args.srt and not args.vtt)  # default to TXT if none chosen
-
     base = transcribe(
         input_arg=args.input,
-        outdir=Path(args.outdir),
-        lang_priority=[x.strip() for x in args.lang_priority.split(",") if x.strip()],
         force_asr=args.force_asr,
-        asr_model=args.asr_model,
-        device=args.device,
-        word_timestamps=args.word_timestamps,
-        write_txt_out=write_txt_out,
-        write_srt_out=args.srt,
-        write_vtt_out=args.vtt,
         asr_language=args.asr_language,
         no_vad=args.no_vad,
         ffmpeg_location=args.ffmpeg_location,
         debug=args.debug,
     )
-    print(f"Done. Outputs at: {base}.(txt|srt|vtt)")
+    print(f"Successfully transcribed video to: {base.with_suffix('.txt')} and {base.with_suffix('.srt')}")
 
 if __name__ == "__main__":
     main()
