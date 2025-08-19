@@ -68,7 +68,7 @@ def run_translation(target_language: str) -> str:
 def run_generation() -> str:
     """Generate final video with translated audio."""
     args = [
-        "python3", "generate_audio.py",
+        "python3", "generate_video.py",
         "--srt", str(TRANSLATED_FILE),
         "--video-input", str(VIDEO_FILE),
         "--audio-input", str(AUDIO_FILE),
@@ -79,7 +79,7 @@ def run_generation() -> str:
     result = subprocess.run(args, capture_output=True, text=True)
 
     if result.returncode != 0:
-        raise RuntimeError(f"Audio generation failed: {result.stderr}")
+        raise RuntimeError(f"Video generation failed: {result.stderr}")
 
     return result.stdout
 

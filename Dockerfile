@@ -18,7 +18,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY transcribe.py .
 COPY translate.py .
-COPY generate_audio.py .
+COPY generate_video.py .
 COPY lambda_function.py .
 
 CMD ["lambda_function.lambda_handler"]
