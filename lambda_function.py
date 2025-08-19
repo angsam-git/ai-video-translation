@@ -5,10 +5,8 @@ import boto3
 from pathlib import Path
 from typing import Dict, Any
 
-# AWS DynamoDB table for job tracking
 DDB = boto3.resource("dynamodb").Table(os.environ["JOBS_TABLE"])
 
-# Constants
 TEMP_DIR = Path("/tmp")
 TRANSCRIPT_FILE = TEMP_DIR / "transcript.srt"
 TRANSLATED_FILE = TEMP_DIR / "transcript-translated.srt"
