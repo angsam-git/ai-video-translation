@@ -285,7 +285,7 @@ def synthesize_cue(cue: Cue, model: str, voice: str, fmt: str, debug=False) -> T
 def main():
     global OUTDIR
     
-    ap = argparse.ArgumentParser(description="Generate aligned audio from SRT with OpenAI TTS (one call per cue).")
+    ap = argparse.ArgumentParser(description="Generate video with aligned audio from SRT with OpenAI TTS (one call per cue).")
     ap.add_argument("--srt", required=True, help="SRT file (timing + text)")
     ap.add_argument("--voice", default="alloy", help="OpenAI TTS voice")
     ap.add_argument("--model", default="gpt-4o-mini-tts", help="OpenAI TTS model")

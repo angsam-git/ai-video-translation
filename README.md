@@ -83,7 +83,7 @@ GET /getTranslatedVideo/{job_id}
    - Preserves timing and formatting
    - Outputs: `transcript-translated.srt`
 
-3. **Audio Generation** (`generate_audio.py`)
+3. **Translated Video Generation** (`generate_video.py`)
    - Generates translated speech using OpenAI TTS
    - Applies auto-ducking to original audio
    - Overlays translated audio onto video
@@ -119,9 +119,9 @@ python3 transcribe.py "https://www.youtube.com/watch?v=dQw4w9WgXcQ" --force-asr
 ```bash
 python3 translate.py --srt tmp/transcript.srt --target-lang French
 ```
-### Run audio generation
+### Run video generation
 ```bash
-python3 generate_audio.py --srt tmp/transcript-translated.srt \
+python3 generate_video.py --srt tmp/transcript-translated.srt \
   --video-input tmp/original_video.mp4 \
   --audio-input tmp/original_audio.wav \
   --autoducking
