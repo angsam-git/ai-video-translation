@@ -154,4 +154,4 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ## Disclaimer
 
-This software is provided strictly for personal or educational use. It is NOT hosted anywhere in compliance with YouTube's Terms of Service. Users are responsible for ensuring their use of this software adheres to applicable laws and platform policies.
+This software is provided strictly for personal or educational use. It is NOT hosted anywhere in compliance with YouTube's Terms of Service. Users are responsible for ensuring their use of this software adheres to local laws and platform policies.
