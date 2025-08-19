@@ -151,3 +151,7 @@ The service supports translation to 100+ languages including:
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+## Disclaimer
+
+This software is provided strictly for personal or educational use. It is NOT hosted anywhere in compliance with YouTube's Terms of Service. Users are responsible for ensuring their use of this software adheres to applicable laws and platform policies.
