@@ -4,9 +4,9 @@ from pathlib import Path
 from typing import List
 from openai import OpenAI
 
-DEFAULT_MODEL = "gpt-4o-mini"
-DEFAULT_TEMPERATURE = 0.3
-DEFAULT_OUTPUT_DIR = "out"
+MODEL = "gpt-4o-mini"
+TEMPERATURE = 0.3
+OUTDIR = Path("tmp")
 MAX_RETRIES = 3
 
 # UTF-8 console encoding on Windows
@@ -75,7 +75,7 @@ def render_srt(cues:List[SrtCue]) -> str:
 
 # LLM wrapper class
 class LLM:
-    def __init__(self, model: str = DEFAULT_MODEL, temperature: float = DEFAULT_TEMPERATURE, max_retries: int = MAX_RETRIES):
+    def __init__(self, model: str = MODEL, temperature: float = TEMPERATURE, max_retries: int = MAX_RETRIES):
         self.client = OpenAI()
         self.model = model
         self.temperature = temperature
@@ -113,12 +113,12 @@ TRANSLATE_SYSTEM = (
 )
 
 def main():
+    global OUTDIR
+
     ap = argparse.ArgumentParser(description="Translate SRT cue-by-cue, keeping alignment 1-to-1.")
     ap.add_argument("--srt", required=True, help="Path to input SRT file")
     ap.add_argument("--target-lang", required=True, help="Target language (e.g., es, Japanese)")
-    ap.add_argument("--model", default=DEFAULT_MODEL, help="OpenAI model (default: gpt-4o-mini)")
-    ap.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
-    ap.add_argument("--outdir", default=DEFAULT_OUTPUT_DIR)
+    ap.add_argument("--outdir")
     args = ap.parse_args()
 
     srt_path = Path(args.srt)
@@ -130,11 +130,12 @@ def main():
     if not cues:
         raise SystemExit("No cues parsed from SRT.")
 
-    outdir = Path(args.outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
+    if args.outdir:
+        OUTDIR = Path(args.outdir)
+    OUTDIR.mkdir(parents=True, exist_ok=True)
     stem = srt_path.stem
 
-    llm = LLM(model=args.model, temperature=args.temperature)
+    llm = LLM(model=MODEL, temperature=TEMPERATURE)
 
     new_cues = []
     for cue in cues:
@@ -146,7 +147,7 @@ def main():
         new_cues.append(SrtCue(cue.idx, cue.start, cue.end, translated))
 
     srt_out = render_srt(new_cues)
-    out_path = outdir / f"{stem}-translated.srt"
+    out_path = OUTDIR / f"{stem}-translated.srt"
     out_path.write_text(srt_out, encoding="utf-8")
 
     print(f"Successfully translated transcript to: {out_path}")

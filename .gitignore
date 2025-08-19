@@ -9,4 +9,5 @@ logs/
 .classpath/
 *.iml
 settings.xml
-out/
+tmp/
+__pycache__/

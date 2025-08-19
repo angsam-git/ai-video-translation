@@ -11,10 +11,9 @@ from pathlib import Path
 from typing import List, Optional, Tuple, Any, Dict, Iterator
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 from youtube_transcript_api import YouTubeTranscriptApi
-# Removed unused formatters import for faster startup
 
 # Global config
-OUTDIR = Path(os.getenv("TRANSCRIBE_OUTDIR", "out"))
+OUTDIR = Path("tmp") 
 LANG_PRIORITY = [x.strip() for x in os.getenv("TRANSCRIBE_LANG_PRIORITY", "en,en-US,en-GB").split(",") if x.strip()]
 ASR_MODEL = os.getenv("TRANSCRIBE_ASR_MODEL", "medium")   # tiny/base/small/medium/large-v3
 DEVICE = os.getenv("TRANSCRIBE_DEVICE", "auto")           # auto/cpu/cuda
@@ -358,24 +357,73 @@ def ft_to_segments(ft) -> List[Segment]:
     return segs
 
 
-# YouTube audio download (yt-dlp)
+# YouTube video download (yt-dlp)
 
-def download_audio(url: str, outdir: Path, ffmpeg_location: Optional[str], debug: bool=False) -> Path:
-    out_tpl = str(outdir / "%(id)s.%(ext)s")
-    cmd = ["yt-dlp", "-f", "bestaudio/best", "-o", out_tpl, url]
+def download_video(url: str, outdir: Path, ffmpeg_location: Optional[str], debug: bool=False) -> Tuple[Path, Path]:
+    """Download full video and extract audio for transcription.
+    
+    Returns:
+        Tuple[Path, Path]: (video_path, audio_path) - Always original_video.mp4 and original_audio.wav
+    """
+    # Define fixed output paths
+    video_path = outdir / "original_video.mp4"
+    audio_path = outdir / "original_audio.wav"
+    
+    # Download the full video with fixed filename
+    cmd = [
+        "yt-dlp",
+        "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+        "--referer", "https://www.youtube.com/",
+        "--add-header", "Accept-Language:en-US,en;q=0.9",
+        "--sleep-interval", "1",
+        "--max-sleep-interval", "3",
+        "-f", "best[ext=mp4]/best",
+        "-o", str(video_path),
+        url
+    ]
     if ffmpeg_location:
         cmd += ["--ffmpeg-location", ffmpeg_location]
     if debug:
-        print("[DEBUG] Running:", " ".join(cmd))
+        print("[DEBUG] Downloading video:", " ".join(cmd))
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
-        raise RuntimeError(f"yt-dlp failed: {proc.stderr.strip()}")
-    files = sorted(outdir.glob("*.*"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not files:
-        raise RuntimeError("Audio download succeeded but no file found.")
+        raise RuntimeError(f"yt-dlp video download failed: {proc.stderr.strip()}")
+    
+    if not video_path.exists():
+        raise RuntimeError("Video download succeeded but file was not created at expected location.")
+    
     if debug:
-        print(f"[DEBUG] Downloaded audio: {files[0]}")
-    return files[0]
+        print(f"[DEBUG] Downloaded video: {video_path}")
+    
+    # Extract audio from the video for transcription
+    ffmpeg_bin = _which_ffbin("ffmpeg", ffmpeg_location)
+    
+    extract_cmd = [
+        ffmpeg_bin, "-y", "-i", str(video_path),
+        "-vn",  # No video
+        "-acodec", "pcm_s16le",  # Uncompressed audio for best quality
+        "-ar", "16000",  # 16kHz sample rate (optimal for Whisper)
+        "-ac", "1",  # Mono
+        str(audio_path)
+    ]
+    
+    if debug:
+        print("[DEBUG] Extracting audio:", " ".join(extract_cmd))
+    
+    proc = subprocess.run(extract_cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Audio extraction failed: {proc.stderr.strip()}")
+    
+    if debug:
+        print(f"[DEBUG] Extracted audio: {audio_path}")
+    
+    return video_path, audio_path
+
+
+def download_audio(url: str, outdir: Path, ffmpeg_location: Optional[str], debug: bool=False) -> Path:
+    """Legacy function - now downloads video and returns audio path for backward compatibility."""
+    _, audio_path = download_video(url, outdir, ffmpeg_location, debug)
+    return audio_path
 
 
 # Local MP4: find & extract subtitles
@@ -756,20 +804,24 @@ def transcribe(
         if not segs:
             if debug:
                 print("[DEBUG] No usable captions; switching to ASR.")
-            with tempfile.TemporaryDirectory() as td:
-                audio = download_audio(input_arg, Path(td), ffmpeg_location=ffmpeg_location, debug=debug)
-                
-                # Use optimized Whisper transcription
-                segs, detected_lang = whisper_transcribe(
-                    audio,
-                    model_size=ASR_MODEL,
-                    device=DEVICE,
-                    language=asr_language,
-                    vad=not no_vad,
-                    debug=debug,
-                )
-                if debug:
-                    print(f"[DEBUG] ASR language detected: {detected_lang}")
+            
+            # Download video and extract audio (keep video in output directory)
+            video_path, audio_path = download_video(input_arg, OUTDIR, ffmpeg_location=ffmpeg_location, debug=debug)
+            if debug:
+                print(f"[DEBUG] Video saved to: {video_path}")
+                print(f"[DEBUG] Audio extracted to: {audio_path}")
+            
+            # Use optimized Whisper transcription
+            segs, detected_lang = whisper_transcribe(
+                audio_path,
+                model_size=ASR_MODEL,
+                device=DEVICE,
+                language=asr_language,
+                vad=not no_vad,
+                debug=debug,
+            )
+            if debug:
+                print(f"[DEBUG] ASR language detected: {detected_lang}")
 
         build_and_write_from_segments(segs)
         return base
@@ -781,6 +833,8 @@ def clear_whisper_cache():
 
 
 def main():
+    global OUTDIR
+    
     p = argparse.ArgumentParser(
         description="Transcribe a YouTube URL or local media"
     )
@@ -789,9 +843,15 @@ def main():
     p.add_argument("--asr-language", default=None, help="Force ASR language (e.g., en); default: auto-detect")
     p.add_argument("--no-vad", action="store_true", help="Disable VAD filtering in ASR")
     p.add_argument("--ffmpeg-location", default=None, help="Path to ffmpeg bin dir or ffmpeg.exe (and ffprobe)")
+    p.add_argument("--outdir", help="Output directory (default: tmp)")
     p.add_argument("--debug", action="store_true", help="Print debug info")
     p.add_argument("--clear-cache", action="store_true", help="Clear Whisper model cache after transcription")
     args = p.parse_args()
+
+    # Set global output directory only if provided
+    if args.outdir:
+        OUTDIR = Path(args.outdir)
+    OUTDIR.mkdir(parents=True, exist_ok=True)
 
     try:
         # Use optimized transcription
