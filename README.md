@@ -11,7 +11,7 @@ A service that automatically transcribes, translates, and regenerates videos wit
 The service uses a serverless, event-driven architecture:
 
 1. **API Gateway** - RESTful endpoints for job management
-2. **AWS Lambda** - Video processing pipeline (containerized)
+2. **AWS Lambda** - Video processing pipeline (created from container image, see Dockerfile)
 3. **SQS** - Asynchronous job queuing
 4. **DynamoDB** - Job status and metadata storage
 5. **S3** - Storage for the translated videos
@@ -65,7 +65,6 @@ GET /getTranslatedVideo/{job_id}
 ```json
 {
   "job_id": "job-12345-67890",
-  "status": "completed",
   "download_url": "https://s3.amazonaws.com/translation-output/job-12345-67890/output.mp4",
 }
 ```
