@@ -1,6 +1,6 @@
 # AI Video Translation Service
 
-Demo showcasing functionality with a basic UI: https://www.youtube.com/watch?v=a_qdbJr8ISE
+Demo showcasing functionality with a basic UI: https://www.youtube.com/watch?v=EeUdjfYkc38
 
 A service that automatically transcribes, translates, and regenerates videos with translated audio overlays. The service creates multilingual content from YouTube videos or uploaded media. This repository contains the translation engine piece. Below is a simplistic severless architecture diagram used for a small deployment.
 
